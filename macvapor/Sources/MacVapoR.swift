@@ -116,6 +116,30 @@ final class Model: ObservableObject {
                             to: Paths.wineopenxr.appending(path: "wineopenxr64.json"))
             try fm.copyItem(at: Paths.bundledCode.appending(path: "wineopenxr/aarch64-unix"),
                             to: Paths.wineopenxr.appending(path: "aarch64-unix"))
+            // Rosetta CrossOver (x86_64 wine) needs x86_64 wineopenxr + alvrxr. Keep a local
+            // overlay under Application Support/MacVapoR/rosetta/ so Install does not wipe it.
+            let rosetta = Paths.support.appending(path: "rosetta")
+            let rosettaUnix = rosetta.appending(path: "wineopenxr/x86_64-unix")
+            if fm.fileExists(atPath: rosettaUnix.path) {
+                let destUnix = Paths.wineopenxr.appending(path: "x86_64-unix")
+                try? fm.removeItem(at: destUnix)
+                try fm.copyItem(at: rosettaUnix, to: destUnix)
+                let pe = rosetta.appending(path: "wineopenxr/x86_64-windows/wineopenxr.dll")
+                if fm.fileExists(atPath: pe.path) {
+                    try? fm.removeItem(at: Paths.wineopenxr.appending(path: "x86_64-windows/wineopenxr.dll"))
+                    try fm.copyItem(at: pe, to: Paths.wineopenxr.appending(path: "x86_64-windows/wineopenxr.dll"))
+                }
+            }
+            let rosettaRuntime = rosetta.appending(path: "runtime/libalvrxr.dylib")
+            if fm.fileExists(atPath: rosettaRuntime.path) {
+                for name in ["libalvrxr.dylib", "libalvr_server_core.dylib"] {
+                    let src = rosetta.appending(path: "runtime").appending(path: name)
+                    guard fm.fileExists(atPath: src.path) else { continue }
+                    let dst = Paths.runtime.appending(path: name)
+                    try? fm.removeItem(at: dst)
+                    try fm.copyItem(at: src, to: dst)
+                }
+            }
             try? fm.removeItem(at: Paths.script)
             try fm.copyItem(at: Paths.bundledData.appending(path: "notproton-vr-setup.sh"), to: Paths.script)
             try? fm.removeItem(at: Paths.audioHelper)

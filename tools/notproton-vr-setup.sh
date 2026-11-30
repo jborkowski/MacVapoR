@@ -12,10 +12,11 @@
 #       an OpenVR game: OpenComposite's 64-bit openvr_api.dll replaces the game's own, which is
 #       kept as openvr_api.dll.orig and put back by --undo
 #
-# What goes where, and why (NotProton 1.0.3's run script):
-#   - wineopenxr goes into aarch64-windows/ and aarch64-unix/ under the prefix's Steam staging
-#     directory. The run script puts that directory first on WINEDLLPATH and prunes stray
-#     files in it, but not subdirectories; Wine's ARM64EC loader looks in those two.
+# What goes where, and why (NotProton's run script):
+#   - wineopenxr goes under the prefix's Steam staging directory, which the run script puts
+#     first on WINEDLLPATH (and prunes stray files in, but not subdirectories). FEX/aarch64
+#     Wine looks in aarch64-windows/ and aarch64-unix/; Rosetta x86_64 Wine looks in
+#     x86_64-windows/ and x86_64-unix/. Staging matches whichever wine the runner actually uses.
 #   - HKCU\Software\Wine\VR is written as a persistent key. The Steam shim creates it volatile
 #     on every launch and leaves it alone when it already exists; without SteamVR it would
 #     mark VR unavailable.
@@ -64,10 +65,35 @@ exe_dir=$(dirname "$game/$exe")
 staging="$prefix/drive_c/Program Files (x86)/Steam"
 sys32="$prefix/drive_c/windows/system32"
 
+# Prefer FEX/aarch64 Wine; fall back to Rosetta x86_64 (CrossOver 26.3) like NotProton's run script.
+if [ ! -d "$RUNNER/lib/wine" ]; then
+    latest=
+    for d in "$HOME/Library/Application Support/notproton/runners"/crossover-*/CrossOver; do
+        [ -d "$d/lib/wine" ] || continue
+        latest=$d
+    done
+    [ -n "$latest" ] && RUNNER=$latest
+fi
+[ -d "$RUNNER/lib/wine" ] || { echo "NotProton CrossOver runner not found under ~/Library/Application Support/notproton/runners" >&2; exit 1; }
+
 wine_unix="$RUNNER/lib/wine/aarch64-unix"
 export CX_ROOT="$RUNNER" CX_HOME="$HOME/Library/Application Support/CrossOver"
 export WINELOADER="$wine_unix/wine.app/Contents/MacOS/wine"
 export WINESERVER="$RUNNER/bin/wineserver-arm64"
+if [ ! -x "$WINELOADER" ] || [ ! -x "$WINESERVER" ]; then
+    wine_unix="$RUNNER/lib/wine/x86_64-unix"
+    export WINELOADER="$wine_unix/wine"
+    export WINESERVER="$RUNNER/bin/wineserver"
+    [ -x "$WINESERVER" ] || export WINESERVER="$RUNNER/bin/wineserver-x86"
+fi
+[ -x "$WINELOADER" ] || { echo "no wine in $RUNNER" >&2; exit 1; }
+# Match NotProton run + wineopenxr/build.sh: FEX stages aarch64-*; Rosetta stages x86_64-*.
+unix_dir=${wine_unix##*/}
+case "$unix_dir" in
+    aarch64-unix) pe_dir=aarch64-windows ;;
+    x86_64-unix) pe_dir=x86_64-windows ;;
+    *) echo "unsupported wine unix dir: $unix_dir" >&2; exit 1 ;;
+esac
 export WINEDLLPATH="$RUNNER/lib/wine/x86_64-windows:$wine_unix"
 export WINEPREFIX="$prefix" WINEDEBUG=-all
 # The game's own process; matching the prefix path would also catch anything tailing its logs.
@@ -96,7 +122,10 @@ if [ $undo -eq 1 ]; then
         fi
     done
     rm -rf "$staging/aarch64-windows/wineopenxr.dll" "$staging/aarch64-unix/wineopenxr.so" \
-        "$staging/aarch64-unix/libopenxr_loader.dylib" "$sys32/wineopenxr.dll" "$sys32/wineopenxr64.json" \
+        "$staging/aarch64-unix/libopenxr_loader.dylib" \
+        "$staging/x86_64-windows/wineopenxr.dll" "$staging/x86_64-unix/wineopenxr.so" \
+        "$staging/x86_64-unix/libopenxr_loader.dylib" \
+        "$sys32/wineopenxr.dll" "$sys32/wineopenxr64.json" \
         "$exe_dir/d3d11.dll"
     reg delete 'HKCU\Software\Wine\VR' /f || true
     reg delete "HKCU\\Software\\Wine\\AppDefaults\\$exe_name\\DllOverrides" /v d3d11 /f || true
@@ -106,16 +135,15 @@ if [ $undo -eq 1 ]; then
     exit 0
 fi
 
-for f in x86_64-windows/wineopenxr.dll aarch64-unix/wineopenxr.so aarch64-unix/libopenxr_loader.dylib wineopenxr64.json; do
-    [ -f "$WOX/$f" ] || { echo "missing $WOX/$f; run NotProton's wineopenxr/build.sh" >&2; exit 1; }
+for f in x86_64-windows/wineopenxr.dll "$unix_dir/wineopenxr.so" "$unix_dir/libopenxr_loader.dylib" wineopenxr64.json; do
+    [ -f "$WOX/$f" ] || { echo "missing $WOX/$f; run NotProton's wineopenxr/build.sh (UNIX_ARCH matches runner)" >&2; exit 1; }
 done
 
-mkdir -p "$staging/aarch64-windows" "$staging/aarch64-unix"
-cp -f "$WOX/x86_64-windows/wineopenxr.dll" "$staging/aarch64-windows/"
-cp -f "$WOX/aarch64-unix/wineopenxr.so" "$WOX/aarch64-unix/libopenxr_loader.dylib" "$staging/aarch64-unix/"
+mkdir -p "$staging/$pe_dir" "$staging/$unix_dir"
+cp -f "$WOX/x86_64-windows/wineopenxr.dll" "$staging/$pe_dir/"
+cp -f "$WOX/$unix_dir/wineopenxr.so" "$WOX/$unix_dir/libopenxr_loader.dylib" "$staging/$unix_dir/"
 # The Khronos loader opens the runtime by its system32 path; Wine then takes the builtin.
 cp -f "$WOX/x86_64-windows/wineopenxr.dll" "$WOX/wineopenxr64.json" "$sys32/"
-
 if [ "${GFX:-dxvk}" = dxmt ]; then
     rm -f "$exe_dir/d3d11.dll"
     reg delete "HKCU\\Software\\Wine\\AppDefaults\\$exe_name\\DllOverrides" /v d3d11 /f 2>/dev/null || true

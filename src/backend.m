@@ -11,8 +11,9 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
-#include <time.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
+#include <time.h>
 
 #include "alvr_capi.h"
 #include "alvrxr.h"
@@ -315,6 +316,18 @@ static void make_encoder(void) {
     }
     if (g_pool) { CFRelease(g_pool); g_pool = NULL; }
     g_last_config = nil;
+
+    // VideoToolbox rejects 0x0 (-12902). alvr_initialize often hands that back before a
+    // client negotiates, and a failed create here used to leave every submit "not ready".
+    if (g_out_w < 16 || g_out_h < 16) {
+        uint32_t fb_w = g_setup.target_w ?: (g_eye_w >= 16 ? g_eye_w : 2144);
+        uint32_t fb_h = g_setup.target_h ?: (g_eye_h >= 16 ? g_eye_h : 2048);
+        axr_log("encoder size %ux%u invalid; falling back to %ux%u", g_out_w, g_out_h, fb_w, fb_h);
+        g_eye_w = g_out_w = fb_w;
+        g_eye_h = g_out_h = fb_h;
+        g_ffr.enabled = 0;
+    }
+
     NSDictionary *attrs = @{
         (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
         (id)kCVPixelBufferWidthKey : @(g_out_w * 2),
@@ -323,15 +336,49 @@ static void make_encoder(void) {
         (id)kCVPixelBufferMetalCompatibilityKey : @YES,
     };
     CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attrs, &g_pool);
-    bool hevc = g_setup.codec == ALVR_CODEC_HEVC;
-    NSDictionary *spec = @{
-        (id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl : @YES,
-        (id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES,
-    };
-    OSStatus st = VTCompressionSessionCreate(NULL, (int32_t)g_out_w * 2, (int32_t)g_out_h,
+
+    // Rosetta (NotProton x86_64 Wine) rejects HEVC sessions created with
+    // EnableLowLatencyRateControl or RequireHardwareAcceleratedVideoEncoder (-12902/-12908).
+    // Native arm64 accepts them. Prefer HEVC without those keys under translation; fall back
+    // to H264 if create still fails so submits are not stuck "not ready" forever.
+    int translated = 0;
+    size_t translated_sz = sizeof translated;
+    sysctlbyname("sysctl.proc_translated", &translated, &translated_sz, NULL, 0);
+
+    bool want_hevc = g_setup.codec == ALVR_CODEC_HEVC;
+    bool hevc = want_hevc;
+    NSDictionary *spec;
+    if (translated && hevc) {
+        spec = @{ (id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder : @YES };
+    } else {
+        spec = @{
+            (id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl : @YES,
+            (id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES,
+        };
+    }
+
+    int32_t enc_w = (int32_t)g_out_w * 2, enc_h = (int32_t)g_out_h;
+    OSStatus st = VTCompressionSessionCreate(NULL, enc_w, enc_h,
                                              hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
                                              (__bridge CFDictionaryRef)spec, NULL, NULL, NULL, NULL, &g_encoder);
-    if (st != noErr) { axr_log("VTCompressionSessionCreate failed: %d", (int)st); g_encoder = NULL; return; }
+    if (st != noErr && hevc) {
+        axr_log("HEVC encoder failed (%d) at %dx%d%s; trying H264", (int)st, enc_w, enc_h,
+                translated ? " under Rosetta" : "");
+        hevc = false;
+        spec = @{
+            (id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl : @YES,
+            (id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES,
+        };
+        st = VTCompressionSessionCreate(NULL, enc_w, enc_h, kCMVideoCodecType_H264,
+                                        (__bridge CFDictionaryRef)spec, NULL, NULL, NULL, NULL, &g_encoder);
+    }
+    if (st != noErr) {
+        axr_log("VTCompressionSessionCreate failed: %d (%dx%d side-by-side)", (int)st, enc_w, enc_h);
+        g_encoder = NULL;
+        return;
+    }
+    // handle_encoded keys off g_setup.codec; keep it aligned with the session we actually got.
+    if (want_hevc && !hevc) g_setup.codec = ALVR_CODEC_H264;
     set_prop(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     set_prop(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     set_prop(kVTCompressionPropertyKey_ProfileLevel,
@@ -513,6 +560,16 @@ static void start_core(void) {
     pthread_mutex_lock(&g_lock);
     g_eye_w = target.stream_width;
     g_eye_h = target.stream_height;
+    // alvr_initialize often returns 0x0 before a client has negotiated a stream size.
+    // VideoToolbox rejects a zero-sized session (-12902), and CLIENT_CONNECTED never
+    // remakes the encoder — so without a fallback every submit stays "not ready" and
+    // the headset gets a black view forever.
+    if (!g_eye_w || !g_eye_h) {
+        stream_setup preview = read_stream_setup();
+        g_eye_w = preview.target_w ?: 2144;
+        g_eye_h = preview.target_h ?: 2048;
+        axr_log("ALVR stream size 0x0; using dashboard target %ux%u", g_eye_w, g_eye_h);
+    }
     apply_setup();
     pthread_mutex_unlock(&g_lock);
     alvr_start_connection();
@@ -543,6 +600,15 @@ static void *event_thread(void *arg) {
                 g_have_offset = false;
                 g_tracking_real = false;
                 g_samples_since_real = 0;
+                // Recover from a failed 0x0 init if we somehow still have no encoder.
+                if (!g_encoder || !g_pool) {
+                    if (!g_eye_w || !g_eye_h) {
+                        g_eye_w = g_setup.target_w ?: 2144;
+                        g_eye_h = g_setup.target_h ?: 2048;
+                    }
+                    compute_foveation();
+                    make_encoder();
+                }
                 pthread_mutex_unlock(&g_lock);
                 axr_log("headset connected");
                 break;
